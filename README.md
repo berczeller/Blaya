@@ -4,7 +4,7 @@
 
 ---
 
-I came to Blender from Maya and used Maya Config Pro for years, until version 2.4 started checking its license with Gumroad on every launch and switched off tools like quad view whenever the check failed or I was offline. It also shipped a frozen copy of Blender 4.3's keymap, so in Blender 5.x dozens of shortcuts pointed at operators that no longer exist. Blaya is my own take, written as a small patch on Blender's current default keymap so new Blender shortcuts survive upgrades. Maya is the starting point, not the target, and I keep adding the tools I want while modeling.
+I came to Blender from Maya and used Maya Config Pro for years, until version 2.4 started checking its license with Gumroad on every launch and switched off tools like quad view whenever the check failed or I was offline. It also shipped a frozen copy of Blender 4.3's keymap, so in Blender 5.x dozens of shortcuts pointed at operators that no longer exist. Blaya is my own take, written as a small patch on Blender's current default keymap so new Blender shortcuts survive upgrades.
 
 ## Features
 
