@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-10
+
 ### Changed
 - Unity Export writes an Empty root into the FBX as its top node, with its objects under it. Roots already exported keep their file structure, so prefabs that use them don't break; Forget Export Settings switches a root to the new one. With Merge per LOD, the merged LODs stay under the Empty.
 - Unity Export: roots named `*_COL` export without smoothing groups and vertex colours, and show COL in the export list.
@@ -130,7 +132,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Clipping Tool (Shift+C) with capping, preview, readout, in-tool undo and key hints.
 - Axis indicator presets.
 
-[Unreleased]: https://github.com/berczeller/Blaya/compare/0.8.0...HEAD
+[Unreleased]: https://github.com/berczeller/Blaya/compare/0.9.0...HEAD
+[0.9.0]: https://github.com/berczeller/Blaya/releases/tag/0.9.0
 [0.8.0]: https://github.com/berczeller/Blaya/releases/tag/0.8.0
 [0.7.0]: https://github.com/berczeller/Blaya/releases/tag/0.7.0
 [0.6.0]: https://github.com/berczeller/Blaya/releases/tag/0.6.0
