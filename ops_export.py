@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Unity Export: one FBX per export root, from the Ctrl+S pie and the sidebar (Blaya tab).
 
-A root is an Empty (exports what is parented under it, not the Empty itself), a mesh (exports itself and
-its children, for collision, shadow proxy or guide meshes kept as their own file) or a collection (exports
-its objects). The file is named after the root.
+A root is an Empty (exports itself as the FBX's top node and what is parented under it), a mesh (exports
+itself and its children, for collision, shadow proxy or guide meshes kept as their own file) or a collection
+(exports its objects). The file is named after the root. Roots named *_COL use the collision preset: no
+smoothing groups and no vertex colours.
 
-Each root remembers the folder, the scale settings and the object names of its first export. Later exports
+Each root remembers the folder, the scale settings, whether its Empty is written (Empty roots exported
+before that option keep their file structure) and the object names of its first export. Later exports
 go to the same folder at the same size, even if the preferences change, and renamed objects (which break
 the references Unity keeps to them) are reported. Nothing is ever renamed for you.
 
@@ -28,13 +30,15 @@ PATH_KEY = "blaya_export_path"              # on the root: the folder of its fir
 SCALE_KEY = "blaya_export_scale"            # on the root: Apply Scalings of its first export
 BAKE_KEY = "blaya_export_apply_transform"   # on the root: Apply Transform of its first export
 NAMES_KEY = "blaya_export_names"            # on the root: the object names written to the FBX last time
-MEMORY_KEYS = (PATH_KEY, SCALE_KEY, BAKE_KEY, NAMES_KEY)
+ROOT_NODE_KEY = "blaya_export_include_root"  # on an Empty root: whether the Empty itself is in its FBX
+MEMORY_KEYS = (PATH_KEY, SCALE_KEY, BAKE_KEY, NAMES_KEY, ROOT_NODE_KEY)
 
 EXPORT_TYPES = {'MESH', 'EMPTY'}
 _LOD_PREFIX = re.compile(r"^(.*?_LOD\d+)")            # uppercase only: the case Unity's importer recognises
 _LOD_UPPER = re.compile(r"_LOD\d+")
 _LOD_ANY = re.compile(r"_lod\d+", re.IGNORECASE)
 _DUP_RE = re.compile(r"\.\d{3,}$")
+_COL_RE = re.compile(r"_COL$")                        # collision roots: no smoothing, no vertex colours
 _BAD_FILE_CHARS = re.compile(r'[<>:"/\\|?*]')
 _PREVIEW_MODS = {ops_mesh.PREVIEW_NAME, ops_mesh.SHADING_NAME}
 
@@ -148,6 +152,23 @@ def _has_rig_or_animation(root, objs):
     return False
 
 
+def is_collision(root):
+    """A collision root (Desk_COL, a mesh or an Empty holding one mesh per surface) gets the collision
+    preset: no smoothing groups and no vertex colours."""
+    return bool(_COL_RE.search(_DUP_RE.sub("", root.name)))
+
+
+def includes_root(root):
+    """Whether the root Empty itself is written to the FBX, as its top node. New Empty roots: yes. Roots
+    exported before this option existed keep their file structure (no root node), because Unity finds the
+    meshes in an FBX by their place in its hierarchy and a new top node would break prefabs using them."""
+    if not isinstance(root, bpy.types.Object) or root.type != 'EMPTY':
+        return False
+    if ROOT_NODE_KEY in root:
+        return bool(root[ROOT_NODE_KEY])
+    return PATH_KEY not in root
+
+
 def settings_for(root, prefs):
     """The root's remembered scale settings, or the preferences' for a root never exported."""
     scale = root.get(SCALE_KEY) or prefs.unity_apply_scale
@@ -162,14 +183,18 @@ def _is_identity(matrix, eps=1e-5):
     return rot.angle < eps and (scale - scale.__class__((1.0, 1.0, 1.0))).length < eps
 
 
-def check(scene, root, objs, export_names):
+def check(scene, root, objs, export_names, root_node=False):
     """Warnings about things that come out wrong in Unity. Nothing is changed."""
     out = []
     us = scene.unit_settings
     if us.system != 'METRIC' or abs(us.scale_length - 1.0) > 1e-6:
         out.append("Scene units are not metres at Unit Scale 1, so sizes in Unity won't match Blender")
     if isinstance(root, bpy.types.Object) and root.type == 'EMPTY' and not _is_identity(root.matrix_world):
-        out.append(f"{root.name} has rotation or scale; Move to 0,0,0 only moves its position")
+        if root_node:
+            out.append(f"{root.name} has rotation or scale, which is written into the FBX as the top node's "
+                       "(Move to 0,0,0 only moves its position)")
+        else:
+            out.append(f"{root.name} has rotation or scale; Move to 0,0,0 only moves its position")
     names = [o.name for o in objs]
     lower = [n for n in names if _LOD_ANY.search(n) and not _LOD_UPPER.search(n)]
     if lower:
@@ -278,10 +303,12 @@ def _hide_previews(objs, rs):
                 mod.show_viewport = mod.show_render = False
 
 
-def _merge(context, root, objs, rs):
+def _merge(context, root, objs, rs, root_node=False):
     """Join the meshes of each LOD level into one object named after it (Chair_LOD0_seat + Chair_LOD0_legs
-    -> Chair_LOD0). Parts without an LOD suffix join into one named after the root. Objects with children
-    (moving parts and their hinges) and objects deeper in the hierarchy stay as they are."""
+    -> Chair_LOD0). Parts without an LOD suffix join into one named after the root, unless the root itself
+    is written (two nodes can't share its name), then they stay as they are. Objects with children (moving
+    parts and their hinges) and objects deeper in the hierarchy stay as they are. With the root written,
+    the merged objects are parented to it, like the parts they replace."""
     if not isinstance(root, bpy.types.Object) or root.type != 'EMPTY':
         return objs
     base = empty_name(root.name)
@@ -289,7 +316,8 @@ def _merge(context, root, objs, rs):
     for o in objs:
         if o.type == 'MESH' and o.parent == root and not o.children:
             m = _LOD_PREFIX.match(o.name)
-            groups.setdefault(m.group(1) if m else base, []).append(o)
+            if m or not root_node:
+                groups.setdefault(m.group(1) if m else base, []).append(o)
     groups = {k: sorted(v, key=lambda o: natural_key(o.name)) for k, v in groups.items() if len(v) > 1}
     if not groups:
         return objs
@@ -315,6 +343,10 @@ def _merge(context, root, objs, rs):
             rs.names.append((holder, holder.name))
             holder.name = name + ".blaya_export"
         joined.name = name
+        if root_node:
+            mw = joined.matrix_world.copy()
+            joined.parent = root
+            joined.matrix_world = mw
         merged.append(joined)
         dropped.update(parts)
     return [o for o in objs if o not in dropped] + merged
@@ -345,6 +377,8 @@ def export_root(context, root, move_origin, merge):
     if os.path.exists(path) and not os.access(path, os.W_OK):
         return None, [], f"{os.path.basename(path)} is read-only (check it out first)"
     scale, bake = settings_for(root, prefs)
+    root_node = includes_root(root)
+    collision = is_collision(root)
     rs = _Restore()
     try:
         _hide_previews(objs, rs)
@@ -356,17 +390,21 @@ def export_root(context, root, move_origin, merge):
             root.matrix_world = moved
         source = objs
         if merge:
-            objs = _merge(context, root, objs, rs)
+            objs = _merge(context, root, objs, rs, root_node)
+        if root_node:
+            objs = [root] + objs
         context.view_layer.update()
         export_names = sorted(o.name for o in objs)
-        warnings = check(scene, root, source, export_names)
+        warnings = check(scene, root, source, export_names, root_node)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with context.temp_override(selected_objects=objs):
             bpy.ops.export_scene.fbx(
                 filepath=path, check_existing=False, use_selection=True, use_visible=False,
                 use_active_collection=False, global_scale=1.0, apply_unit_scale=True, apply_scale_options=scale,
                 use_space_transform=True, bake_space_transform=bake, object_types=EXPORT_TYPES,
-                use_mesh_modifiers=True, use_mesh_modifiers_render=True, mesh_smooth_type='FACE',
+                use_mesh_modifiers=True, use_mesh_modifiers_render=True,
+                mesh_smooth_type='OFF' if collision else 'FACE',
+                colors_type='NONE' if collision else 'SRGB', prioritize_active_color=True,
                 use_subsurf=False, use_mesh_edges=False, use_tspace=prefs.unity_tangents,
                 use_triangles=prefs.unity_triangulate, use_custom_props=False, add_leaf_bones=False,
                 bake_anim=False, path_mode='AUTO', embed_textures=False, batch_mode='OFF',
@@ -380,6 +418,8 @@ def export_root(context, root, move_origin, merge):
     root[SCALE_KEY] = scale
     root[BAKE_KEY] = int(bake)
     root[NAMES_KEY] = "\n".join(export_names)
+    if isinstance(root, bpy.types.Object) and root.type == 'EMPTY':
+        root[ROOT_NODE_KEY] = int(root_node)
     return path, warnings, None
 
 
@@ -692,6 +732,8 @@ class BLAYA_UL_export_roots(UIList):
             icon = 'EMPTY_AXIS' if idb.type == 'EMPTY' else 'MESH_DATA'
         row = layout.row(align=True)
         row.label(text=idb.name, icon=icon)
+        if is_collision(idb):
+            row.label(text="COL")
         if PATH_KEY in idb:
             row.label(text="", icon='LOCKED')
 
@@ -718,6 +760,9 @@ def _draw_panel(layout, context):
             col.prop(idb, f'["{PATH_KEY}"]', text="Folder")
             scale = {k: n for k, n, _d in SCALE_ITEMS}.get(idb.get(SCALE_KEY), "?")
             col.label(text=f"{scale}, Apply Transform {'on' if idb.get(BAKE_KEY) else 'off'}")
+            if ROOT_NODE_KEY in idb:
+                col.label(text="Root Empty written as the top node" if idb[ROOT_NODE_KEY]
+                          else "Root Empty not written (older file structure)")
 
     col = layout.column(align=True)
     col.label(text="Folder for new roots:")

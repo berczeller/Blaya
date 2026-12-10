@@ -171,7 +171,8 @@ Save pie (Ctrl+S):
 - Set Empty applies location, rotation and scale, and gives objects that share mesh data their own copy first.
 - While UV Island mode is on, Blender's own auto save waits. If it's enabled, Blaya takes an auto save copy instead at the same interval.
 - Unity Export is for static props: a root with a rig or animation is skipped. Hidden objects are exported, objects with Disable in Renders are not, and a read-only FBX is reported instead of overwritten.
-- Each export root remembers the folder, scale settings and object names of its first export. Use Forget (the unlock button) to change them.
+- An Empty root is written as the FBX's top node, with its objects under it. Roots named `*_COL` export without smoothing and vertex colours; other meshes export their colours in sRGB, active colour attribute first.
+- Each export root remembers the folder, scale settings, whether its Empty is written and the object names of its first export, so the file keeps the same size and structure. Empty roots exported with Blaya 0.8.0 keep their structure without the Empty. Use Forget (the unlock button) to change them.
 - Blender can't set Unity's import settings. Check Scale Factor, Animation Type None, Import Animation off and material remapping on the Unity side.
 
 ## Credits

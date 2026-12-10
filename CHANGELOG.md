@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- Unity Export writes an Empty root into the FBX as its top node, with its objects under it. Roots already exported keep their file structure, so prefabs that use them don't break; Forget Export Settings switches a root to the new one. With Merge per LOD, the merged LODs stay under the Empty.
+- Unity Export: roots named `*_COL` export without smoothing groups and vertex colours, and show COL in the export list.
+- Unity Export writes vertex colours in sRGB with the active colour attribute first, the one Unity reads, instead of relying on Blender's defaults.
+
 ## [0.8.0] - 2026-11-27
 
 ### Added
