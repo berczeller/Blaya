@@ -23,6 +23,8 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty, CollectionProperty
 from bpy.types import Menu, Operator, Panel, PropertyGroup, UIList
 
+from .runtime import path_key, preferences as _prefs, require_finished
+
 from . import ops_mesh, ops_uvisland
 from .ops_empty import empty_name, group_empty, natural_key
 
@@ -46,10 +48,6 @@ SCALE_ITEMS = (
     ('FBX_SCALE_ALL', "FBX All", "Unity imports at Scale Factor 1"),
     ('FBX_SCALE_UNITS', "FBX Units Scale", "Unity converts the file's units (a Scale Factor of 0.01 is common)"),
 )
-
-
-def _prefs(context=None):
-    return (context or bpy.context).preferences.addons[__package__].preferences
 
 
 # --------------------------------------------------------------------------- data
@@ -119,7 +117,7 @@ def replace_root(old_obj, new_coll):
                         new_coll[key] = old_obj[key]
 
 
-def members(root, view_layer):
+def members(root, view_layer, in_layer=None):
     """What the root's FBX holds: meshes, and the Empties between them and the root (to keep the
     hierarchy and the pivots of moving parts). Objects with Disable in Renders on are helpers and stay out."""
     if isinstance(root, bpy.types.Collection):
@@ -128,8 +126,9 @@ def members(root, view_layer):
         objs = list(root.children_recursive)
     else:
         objs = [root] + list(root.children_recursive)
-    in_layer = {o.name for o in view_layer.objects}
-    keep = [o for o in objs if o.name in in_layer and not o.hide_render and o.type in EXPORT_TYPES]
+    if in_layer is None:
+        in_layer = set(view_layer.objects)
+    keep = [o for o in objs if o in in_layer and not o.hide_render and o.type in EXPORT_TYPES]
     kept = set(keep)
     needed = set()
     for o in keep:
@@ -336,7 +335,7 @@ def _merge(context, root, objs, rs, root_node=False):
             temps.append(t)
         with context.temp_override(active_object=temps[0], object=temps[0], selected_objects=temps,
                                    selected_editable_objects=temps):
-            bpy.ops.object.join()
+            require_finished(bpy.ops.object.join(), "Joining export meshes")
         joined = temps[0]
         holder = bpy.data.objects.get(name)
         if holder is not None and holder != joined:   # the name is taken (by a part or the root itself)
@@ -362,11 +361,24 @@ def _file_path(root, scene):
     return folder, os.path.join(absolute, _BAD_FILE_CHARS.sub("_", root.name) + ".fbx"), None
 
 
-def export_root(context, root, move_origin, merge):
+def destination_conflict(roots, scene):
+    destinations = {}
+    for root in roots:
+        _, path, error = _file_path(root, scene)
+        if error:
+            continue
+        key = path_key(path).casefold()
+        if key in destinations:
+            return f"{destinations[key]} and {root.name} both export to {path}"
+        destinations[key] = root.name
+    return None
+
+
+def export_root(context, root, move_origin, merge, in_layer=None):
     """Export one root. Returns (file path or None, warnings, error or None)."""
     scene = context.scene
     prefs = _prefs(context)
-    objs, everything = members(root, context.view_layer)
+    objs, everything = members(root, context.view_layer, in_layer)
     if _has_rig_or_animation(root, everything):
         return None, [], "has a rig or animation; export it with your animation setup"
     if not any(o.type == 'MESH' for o in objs):
@@ -398,7 +410,7 @@ def export_root(context, root, move_origin, merge):
         warnings = check(scene, root, source, export_names, root_node)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with context.temp_override(selected_objects=objs):
-            bpy.ops.export_scene.fbx(
+            result = bpy.ops.export_scene.fbx(
                 filepath=path, check_existing=False, use_selection=True, use_visible=False,
                 use_active_collection=False, global_scale=1.0, apply_unit_scale=True, apply_scale_options=scale,
                 use_space_transform=True, bake_space_transform=bake, object_types=EXPORT_TYPES,
@@ -409,8 +421,9 @@ def export_root(context, root, move_origin, merge):
                 use_triangles=prefs.unity_triangulate, use_custom_props=False, add_leaf_bones=False,
                 bake_anim=False, path_mode='AUTO', embed_textures=False, batch_mode='OFF',
                 axis_forward='-Z', axis_up='Y')
+            require_finished(result, "FBX export")
     except (RuntimeError, OSError) as exc:
-        return None, [], str(exc).strip().splitlines()[-1]
+        return None, [], (str(exc).strip() or type(exc).__name__).splitlines()[-1]
     finally:
         rs.restore()
         context.view_layer.update()
@@ -458,7 +471,7 @@ class BLAYA_OT_export_unity(Operator):
     def poll(cls, context):
         return context.scene is not None and len(context.scene.blaya_export_roots) > 0
 
-    def _roots(self, context):
+    def _roots(self, context, in_layer):
         scene = context.scene
         items = [it for it in scene.blaya_export_roots if is_valid(scene, it)]
         if self.mode == 'ACTIVE':
@@ -469,12 +482,17 @@ class BLAYA_OT_export_unity(Operator):
         roots = [root_id(it) for it in items]
         if self.mode == 'SELECTED':
             sel = set(context.selected_objects)
-            roots = [r for r in roots if r in sel or sel & set(members(r, context.view_layer)[1])]
+            roots = [r for r in roots if r in sel or sel & set(members(r, context.view_layer, in_layer)[1])]
         return roots
 
     def execute(self, context):
         scene = context.scene
-        roots = self._roots(context)
+        in_layer = set(context.view_layer.objects)
+        roots = self._roots(context, in_layer)
+        conflict = destination_conflict(roots, scene)
+        if conflict:
+            self.report({'ERROR'}, conflict)
+            return {'CANCELLED'}
         if not roots:
             self.report({'WARNING'}, "Nothing to export: add roots to the export list (or select one)")
             return {'CANCELLED'}
@@ -483,12 +501,13 @@ class BLAYA_OT_export_unity(Operator):
         mode = active.mode if active is not None else 'OBJECT'
         island = bool(getattr(wm, "blaya_uv_island", False))
         if mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode='OBJECT')   # Edit Mode changes only reach the mesh on leaving it
+            if 'FINISHED' not in bpy.ops.object.mode_set(mode='OBJECT'):
+                return {'CANCELLED'}
         done, lines, failed = [], [], 0
         try:
             for root in roots:
                 path, warnings, error = export_root(context, root, scene.blaya_export_move_origin,
-                                                    scene.blaya_export_merge)
+                                                    scene.blaya_export_merge, in_layer)
                 if error:
                     failed += 1
                     lines.append(f"{root.name}: not exported, {error}")

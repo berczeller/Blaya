@@ -12,22 +12,23 @@ temp directory unless another folder is set), only when something changed, and k
 copies of each project.
 """
 
+from datetime import datetime
+import hashlib
 import os
 import re
 import tempfile
 import time
+import uuid
 
 import blf
 import bpy
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy.types import Menu, Operator
 
+from .runtime import modal_running, path_key, preferences as _prefs, require_finished, set_handlers
+
 AUTOSAVE_FOLDER_NAME = "Blaya Autosave"
 AUTOSAVE_TOAST_SECONDS = 1.0
-
-
-def _prefs(context=None):
-    return (context or bpy.context).preferences.addons[__package__].preferences
 
 
 def _dirty_star():
@@ -144,7 +145,8 @@ class BLAYA_OT_file_save(Operator):
         if not bpy.data.filepath:
             bpy.ops.wm.save_mainfile('INVOKE_DEFAULT')
             return {'FINISHED'}
-        bpy.ops.wm.save_mainfile()
+        if 'FINISHED' not in bpy.ops.wm.save_mainfile():
+            return {'CANCELLED'}
         self.report({'INFO'}, f"Saved '{os.path.basename(bpy.data.filepath)}'")
         return {'FINISHED'}
 
@@ -194,7 +196,9 @@ class BLAYA_OT_file_save_incremental(Operator):
         if os.path.exists(target):
             self.report({'ERROR'}, f"File '{target}' exists already! Blend has NOT been saved incrementally!")
             return {'CANCELLED'}
-        bpy.ops.wm.save_as_mainfile(filepath=target)  # Blender adds it to the recent files itself
+        if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=target):
+            self.report({'WARNING'}, "Incremental save cancelled")
+            return {'CANCELLED'}
         self.report({'INFO'}, f"Incrementally saved to {os.path.basename(target)}")
         return {'FINISHED'}
 
@@ -414,15 +418,19 @@ class BLAYA_OT_reload_libraries(Operator):
 
 # --------------------------------------------------------------------------- auto save
 
-_autosave = {"last": 0.0, "changed": False, "active_op": None, "toast_until": 0.0, "toast_text": ""}
+_session = uuid.uuid4().hex
+_autosave = {"status": "", "error": "", "last": 0.0, "changed": False, "active_op": None, "toast_until": 0.0, "toast_text": ""}
 _toast_handle = None
 
 
 def autosave_folder(context=None):
     custom = bpy.path.abspath(_prefs(context).autosave_folder)
-    if custom and os.path.isdir(custom):
-        return custom
-    folder = os.path.join(temp_dir(context), AUTOSAVE_FOLDER_NAME)
+    base = custom or os.path.join(temp_dir(context), AUTOSAVE_FOLDER_NAME)
+    if bpy.data.filepath:
+        key = hashlib.sha256(os.fsencode(path_key(bpy.data.filepath))).hexdigest()[:20]
+    else:
+        key = _session
+    folder = os.path.join(base, f"{autosave_stem()[:48]}_{key}")
     os.makedirs(folder, exist_ok=True)
     return folder
 
@@ -434,32 +442,44 @@ def autosave_stem():
 
 def autosave_files(folder, stem):
     """This project's autosaves in `folder`, oldest first (the date prefix sorts by time)."""
-    pattern = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_" + re.escape(stem) + r"-autosave\.blend\d?$")
+    pattern = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d{6})?_" + re.escape(stem[:48]) + r"-autosave\.blend\d?$")
     try:
         return sorted(f for f in os.listdir(folder) if pattern.match(f))
-    except OSError:
+    except OSError as exc:
+        _autosave["error"] = str(exc)
         return []
 
 
 def auto_save(context, undo=False):
     """Save a copy of the open file into the autosave folder and drop this project's oldest copies."""
-    folder = autosave_folder(context)
-    stem = autosave_stem()
-    path = os.path.join(folder, f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{stem}-autosave.blend")
+    start = time.monotonic()
     try:
-        bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False, copy=True,
-                                    compress=context.preferences.filepaths.use_file_compression)
-    except RuntimeError as exc:
+        folder = autosave_folder(context)
+        stem = autosave_stem()[:48]
+        stamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
+        path = os.path.join(folder, f"{stamp}_{stem}-autosave.blend")
+        if os.path.exists(path):
+            raise FileExistsError("Backup already exists")
+        result = bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False, copy=True,
+                                             compress=context.preferences.filepaths.use_file_compression)
+        require_finished(result, "Auto Save")
+        if not os.path.getsize(path):
+            raise OSError("Empty backup file")
+    except (RuntimeError, OSError) as exc:
+        _autosave["error"] = str(exc)
+        _autosave["changed"] = True
         print("Blaya: auto save failed:", exc)
         return False
+    _autosave["error"] = ""
+    _autosave["status"] = f"Saved {time.strftime('%H:%M:%S')} ({time.monotonic() - start:.2f}s)"
     _autosave["changed"] = False
     limit = max(3, _prefs(context).autosave_limit)
     files = autosave_files(folder, stem)
     for old in files[:max(0, len(files) - limit)]:
         try:
             os.remove(os.path.join(folder, old))
-        except OSError:
-            pass
+        except OSError as exc:
+            _autosave["error"] = str(exc)
     _autosave["toast_text"] = "Auto Saved (undo)" if undo else "Auto Saved"
     _autosave["toast_until"] = time.monotonic() + AUTOSAVE_TOAST_SECONDS
     for win in context.window_manager.windows:
@@ -499,13 +519,19 @@ class BLAYA_OT_auto_save(Operator):
 
     def invoke(self, context, event):
         wm = context.window_manager
+        if event.alt or event.ctrl:
+            try:
+                folder = autosave_folder(context)
+            except OSError as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
         if event.alt:
-            self.filepath = autosave_folder(context) + os.sep
+            self.filepath = folder + os.sep
             self._browse = True
             wm.fileselect_add(self)
             return {'RUNNING_MODAL'}
         if event.ctrl:
-            bpy.ops.wm.path_open(filepath=autosave_folder(context))
+            bpy.ops.wm.path_open(filepath=folder)
             return {'FINISHED'}
         if wm.blaya_auto_save:
             wm.blaya_auto_save = False  # the running modal ends on its next tick
@@ -526,13 +552,19 @@ class BLAYA_OT_auto_save(Operator):
 
     def modal(self, context, event):
         wm = context.window_manager
-        if not wm.blaya_auto_save:
+        if not getattr(wm, "blaya_auto_save", False):
             wm.event_timer_remove(self._timer)
             return {'FINISHED'}
         if event.type == 'TIMER':
+            now = time.monotonic()
+            if now < getattr(self, "_next_check", 0.0):
+                return {'PASS_THROUGH'}
+            self._next_check = now + 0.5
+            if context.screen and context.screen.is_animation_playing:
+                return {'PASS_THROUGH'}
             interval = _prefs(context).autosave_interval
             if (bpy.data.is_dirty and _autosave["changed"]
-                    and time.monotonic() - _autosave["last"] >= interval):
+                    and now - _autosave["last"] >= interval and not modal_running()):
                 auto_save(context)
                 _autosave["last"] = time.monotonic()
         return {'PASS_THROUGH'}
@@ -540,11 +572,18 @@ class BLAYA_OT_auto_save(Operator):
 
 @bpy.app.handlers.persistent
 def _on_depsgraph(scene, depsgraph):
-    _autosave["changed"] = True
+    if getattr(bpy.context.window_manager, "blaya_auto_save", False) and not _autosave["changed"]:
+        if bpy.data.is_dirty or any(update.id is not None for update in depsgraph.updates):
+            _autosave["changed"] = True
 
 
 @bpy.app.handlers.persistent
 def _on_load_post(*_args):
+    global _session
+    _session = uuid.uuid4().hex
+    _autosave.update(status="", error="", active_op=None, toast_until=0.0)
+    if bpy.app.timers.is_registered(_undo_save):
+        bpy.app.timers.unregister(_undo_save)
     wm = bpy.context.window_manager
     if wm is not None and getattr(wm, "blaya_auto_save", False):
         wm.blaya_auto_save = False  # a new file starts with Auto Save off
@@ -660,6 +699,10 @@ class BLAYA_MT_save_pie(Menu):
             row.prop(prefs, "autosave_interval", text="")
             row.prop(prefs, "autosave_undo", text="Undo", toggle=True)
             row.prop(prefs, "autosave_redo", text="Redo", toggle=True)
+        if _autosave["status"]:
+            col.label(text=_autosave["status"], icon='TIME')
+        if _autosave["error"]:
+            col.label(text=_autosave["error"], icon='ERROR')
         # Center: export, previous / next
         center = split.column()
         _export_rows(center, context)
@@ -733,16 +776,17 @@ _classes = (BLAYA_OT_file_new, BLAYA_OT_file_save, BLAYA_OT_file_save_as, BLAYA_
             BLAYA_OT_auto_save, BLAYA_OT_image_clear, BLAYA_MT_save_pie)
 
 
+_handlers = ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
+             (bpy.app.handlers.load_post, _on_load_post),
+             (bpy.app.handlers.undo_pre, _on_undo_pre))
+
+
 def register():
     global _toast_handle
     bpy.types.WindowManager.blaya_auto_save = BoolProperty(name="Auto Save", default=False)
     for cls in _classes:
         bpy.utils.register_class(cls)
-    for handlers, fn in ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
-                         (bpy.app.handlers.load_post, _on_load_post),
-                         (bpy.app.handlers.undo_pre, _on_undo_pre)):
-        if fn not in handlers:
-            handlers.append(fn)
+    set_handlers(_handlers, True)
     _toast_handle = bpy.types.SpaceView3D.draw_handler_add(_draw_autosave_toast, (), 'WINDOW', 'POST_PIXEL')
 
 
@@ -754,11 +798,7 @@ def unregister():
     if _toast_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_toast_handle, 'WINDOW')
         _toast_handle = None
-    for handlers, fn in ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
-                         (bpy.app.handlers.load_post, _on_load_post),
-                         (bpy.app.handlers.undo_pre, _on_undo_pre)):
-        if fn in handlers:
-            handlers.remove(fn)
+    set_handlers(_handlers, False)
     if bpy.app.timers.is_registered(_undo_save):
         bpy.app.timers.unregister(_undo_save)
     for cls in reversed(_classes):
