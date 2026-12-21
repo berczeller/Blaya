@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
+### Added
+- Auto Save shows the last successful save time, duration and any errors in the save pie.
+- Blender regression tests cover saving, exporting, visibility and viewport caches.
+
+### Changed
+- The Clipping Tool reuses mesh outlines while you move the cut line.
+- UV Island mode, Empty visibility and batch exports do less work on large scenes.
+
+### Fixed
+- Unity Export stops before writing if two roots in a batch target the same FBX.
+- Auto Save keeps separate histories for projects with the same filename. Existing backups stay in their original folder.
+- Showing an Empty restores its children independently in each view layer.
+- Cancelled saves and exports no longer report success.
+
 ## [0.9.0] - 2026-12-10
 
 ### Changed
@@ -132,7 +148,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Clipping Tool (Shift+C) with capping, preview, readout, in-tool undo and key hints.
 - Axis indicator presets.
 
-[Unreleased]: https://github.com/berczeller/Blaya/compare/0.9.0...HEAD
+[Unreleased]: https://github.com/berczeller/Blaya/compare/0.10.0...HEAD
+[0.10.0]: https://github.com/berczeller/Blaya/releases/tag/0.10.0
 [0.9.0]: https://github.com/berczeller/Blaya/releases/tag/0.9.0
 [0.8.0]: https://github.com/berczeller/Blaya/releases/tag/0.8.0
 [0.7.0]: https://github.com/berczeller/Blaya/releases/tag/0.7.0
