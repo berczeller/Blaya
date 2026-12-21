@@ -20,6 +20,8 @@ from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
+from .runtime import preferences as _prefs
+
 from . import ops_pivot as piv
 
 KEEP_ITEMS = (
@@ -45,10 +47,6 @@ _NAV_TYPES = {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'WHEELINMOUSE', 'WHEELOUTMOUSE',
 
 
 _running = None  # the active Clipping Tool, if any
-
-
-def _prefs(context):
-    return context.preferences.addons[__package__].preferences
 
 
 # --------------------------------------------------------------------------- cut geometry
@@ -287,6 +285,25 @@ def _hull(points):
 MAX_HULL_POINTS = 4000
 
 
+class OutlineCache:
+    def __init__(self):
+        self.key = None
+
+    def get(self, region, view, objects):
+        key = (region.width, region.height, view.perspective_matrix.copy(),
+               tuple((o.session_uid, o.data.session_uid, o.matrix_world.copy()) for o in objects))
+        if self.key != key:
+            self.hulls = screen_hulls(region, view, objects)
+            self.key = key
+        return self.hulls
+
+
+@bpy.app.handlers.persistent
+def _invalidate_geometry(scene, depsgraph):
+    if _running is not None and any(u.is_updated_geometry for u in depsgraph.updates):
+        _running._outlines.key = None
+
+
 def screen_hulls(region, rv3d, objects):
     """Screen-space convex outline of each mesh (sampled for big meshes)."""
     hulls = []
@@ -297,9 +314,10 @@ def screen_hulls(region, rv3d, objects):
             continue
         buf = np.empty(nv * 3, np.float32)
         me.vertices.foreach_get("co", buf)
-        co = buf.reshape(nv, 3).astype(np.float64)
+        co = buf.reshape(nv, 3)
         if nv > MAX_HULL_POINTS:
             co = co[np.linspace(0, nv - 1, MAX_HULL_POINTS).astype(int)]
+        co = co.astype(np.float64)
         mw = np.array([list(r) for r in obj.matrix_world], dtype=np.float64)
         world = co @ mw[:3, :3].T + mw[:3, 3]
         xy, w, _ok = piv.project(rv3d, region, world)
@@ -402,7 +420,7 @@ class BLAYA_OT_clip_tool(bpy.types.Operator):
 
         a = self._screen(self._w0) if self._w0 is not None else None
         b = self._screen(self._w1) if self._w1 is not None else None
-        hulls = screen_hulls(region, context.region_data, self._objects(context))
+        hulls = self._outlines.get(region, context.region_data, self._objects(context))
         has_line = a is not None and b is not None and (b - a).length > 1.0
         if has_line:
             # Like Hammer: tint only the part of each selected mesh that goes away (or the B half when splitting).
@@ -527,6 +545,7 @@ class BLAYA_OT_clip_tool(bpy.types.Operator):
         self._hot = None
         self._mouse = (event.mouse_region_x, event.mouse_region_y)
         self._applied = 0
+        self._outlines = OutlineCache()
         self._stack = []  # one record per applied cut, for Ctrl+Z inside the tool
         self._rebuild_snap(context)
         self._handle = bpy.types.SpaceView3D.draw_handler_add(self.draw_px, (), 'WINDOW', 'POST_PIXEL')
@@ -543,6 +562,7 @@ class BLAYA_OT_clip_tool(bpy.types.Operator):
         if not self._stack:
             self.report({'INFO'}, "Nothing to undo in this Clipping Tool session")
             return
+        self._outlines.key = None
         undo_record(self._stack.pop())
         self._applied -= 1
         self._rebuild_snap(context)
@@ -581,6 +601,7 @@ class BLAYA_OT_clip_tool(bpy.types.Operator):
         if not changed:
             self.report({'WARNING'}, "The line does not cross any selected mesh")
             return False
+        self._outlines.key = None
         self._stack.append(record)
         self._applied += 1
         msg = f"Clipped {len(changed)} object(s)" + (f", {len(created)} new" if created else "")
@@ -659,11 +680,13 @@ _classes = (BLAYA_OT_clip_tool,)
 
 
 def register():
+    bpy.app.handlers.depsgraph_update_post.append(_invalidate_geometry)
     for cls in _classes:
         bpy.utils.register_class(cls)
 
 
 def unregister():
+    bpy.app.handlers.depsgraph_update_post.remove(_invalidate_geometry)
     global _running
     if _running is not None:
         try:

@@ -20,7 +20,8 @@ from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
 from mathutils.bvhtree import BVHTree
 
-from .ops_uv import _modal_running, _prefs
+from .runtime import modal_running, preferences as _prefs, set_handlers
+
 
 MAX_FACES = 200_000      # bigger meshes are skipped (building their islands would stall the viewport)
 UV_EPS = 1e-10           # squared UV distance under which two corners count as the same UV
@@ -84,6 +85,20 @@ def _uv_border(loop, uv, face_island):
     return True
 
 
+def _island_index(labels, count):
+    order = np.argsort(labels, kind='stable')
+    offsets = np.concatenate(([0], np.bincount(labels, minlength=count).cumsum()))
+    return order, offsets
+
+
+def _rows(entry, kind, ids):
+    order, offsets = entry[kind + "_index"]
+    if len(ids) == 1:
+        i = next(iter(ids))
+        return order[offsets[i]:offsets[i + 1]]
+    return np.isin(entry[kind + "_island"], np.fromiter(ids, np.int32))
+
+
 def _build(obj):
     bm = bmesh.from_edit_mesh(obj.data)
     entry = {"mesh": obj.data.name, "faces": len(bm.faces), "ok": False,
@@ -129,11 +144,13 @@ def _build(obj):
         bvh=bvh,
         bvh_face=np.array([f.index for f in visible], np.int64),
     )
+    for kind in ("tri", "seg"):
+        entry[kind + "_index"] = _island_index(entry[kind + "_island"], len(islands))
     return entry
 
 
 def _settled():
-    return time.monotonic() - _state["last_change"] >= SETTLE_DELAY and not _modal_running()
+    return time.monotonic() - _state["last_change"] >= SETTLE_DELAY and not modal_running()
 
 
 def entry_for(obj, rebuild_ok=True):
@@ -324,9 +341,11 @@ def _island_batches(entry, islands):
     """Fill and outline batches for a set of island indices (None if empty)."""
     if not islands:
         return None
-    ids = np.fromiter(islands, np.int32)
-    tmask = np.isin(entry["tri_island"], ids)
-    smask = np.isin(entry["seg_island"], ids)
+    islands = {i for i in islands if 0 <= i < len(entry["islands"])}
+    if not islands:
+        return None
+    tmask = _rows(entry, "tri", islands)
+    smask = _rows(entry, "seg", islands)
     flat = gpu.shader.from_builtin('UNIFORM_COLOR')
     line = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
     return {
@@ -435,6 +454,9 @@ def leave(context=None):
     if wm is None or not getattr(wm, "blaya_uv_island", False):
         return
     wm.blaya_uv_island = False
+    _cache.clear()
+    _dirty.clear()
+    _sel_dirty.clear()
     _hover.update(obj=None, island=-1)
     _last_sel.clear()
     _tag_redraw(context)
@@ -551,7 +573,7 @@ class BLAYA_OT_uv_island_watch(bpy.types.Operator):
                 limit = max(3, context.preferences.inputs.drag_threshold_mouse)
                 # A transform still running here was started by that press (a gizmo grabbed without
                 # moving): not a click on an island.
-                if press is not None and not _modal_running() and abs(event.mouse_x - press["x"]) <= limit \
+                if press is not None and not modal_running() and abs(event.mouse_x - press["x"]) <= limit \
                         and abs(event.mouse_y - press["y"]) <= limit:
                     self._deferred = press
             elif event.value == 'CLICK' and self._deferred is not None:
@@ -589,19 +611,27 @@ class BLAYA_OT_uv_island_watch(bpy.types.Operator):
 def _on_depsgraph(scene, depsgraph):
     if not _cache:
         return
+    updated, geometry = set(), set()
     for upd in depsgraph.updates:
-        if not isinstance(upd.id, (bpy.types.Object, bpy.types.Mesh)):
-            continue
-        name = upd.id.name
-        for obj_name in list(_cache):
-            obj = bpy.data.objects.get(obj_name)
-            if obj is None or obj.name == name or (obj.data is not None and obj.data.name == name):
-                _sel_dirty.add(obj_name)
-                if upd.is_updated_geometry:
-                    _dirty.add(obj_name)
-                    _state["last_change"] = time.monotonic()
-                    if not bpy.app.timers.is_registered(_settle_timer):
-                        bpy.app.timers.register(_settle_timer, first_interval=SETTLE_DELAY + 0.01)
+        if isinstance(upd.id, (bpy.types.Object, bpy.types.Mesh)):
+            key = (upd.id.id_type, upd.id.name)
+            updated.add(key)
+            if upd.is_updated_geometry:
+                geometry.add(key)
+    if not updated:
+        return
+    changed = False
+    for name, entry in _cache.items():
+        keys = (("OBJECT", name), ("MESH", entry["mesh"]))
+        if not updated.isdisjoint(keys):
+            _sel_dirty.add(name)
+        if not geometry.isdisjoint(keys):
+            _dirty.add(name)
+            changed = True
+    if changed:
+        _state["last_change"] = time.monotonic()
+        if not bpy.app.timers.is_registered(_settle_timer):
+            bpy.app.timers.register(_settle_timer, first_interval=SETTLE_DELAY + 0.01)
 
 
 def _settle_timer():
@@ -610,7 +640,7 @@ def _settle_timer():
     wait = SETTLE_DELAY - (time.monotonic() - _state["last_change"])
     if wait > 0:
         return wait + 0.01
-    if _modal_running():
+    if modal_running():
         return 0.1
     _tag_redraw()
     return None
@@ -650,9 +680,7 @@ def register():
         bpy.utils.register_class(cls)
     _handles.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(
         _draw_3d, (), 'WINDOW', 'POST_VIEW')))
-    for handlers, fn in _handlers:
-        if fn not in handlers:
-            handlers.append(fn)
+    set_handlers(_handlers, True)
 
 
 def unregister():
@@ -666,9 +694,7 @@ def unregister():
     for space, handle in _handles:
         space.draw_handler_remove(handle, 'WINDOW')
     _handles.clear()
-    for handlers, fn in _handlers:
-        if fn in handlers:
-            handlers.remove(fn)
+    set_handlers(_handlers, False)
     if bpy.app.timers.is_registered(_settle_timer):
         bpy.app.timers.unregister(_settle_timer)
     _cache.clear()

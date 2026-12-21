@@ -11,6 +11,8 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty
 from gpu_extras.batch import batch_for_shader
 
+from .runtime import modal_running, preferences as _prefs
+
 from . import ops_pivot as piv
 
 MODES = (
@@ -20,10 +22,6 @@ MODES = (
     ('ISLAND', "Island", "Select whole UV islands", 'UV_ISLANDSEL', 3),
     ('AUTO', "Auto", "Smart select: a click picks the vertex, edge or face closest to the mouse", 'RESTRICT_SELECT_OFF', 4),
 )
-
-
-def _prefs(context):
-    return context.preferences.addons[__package__].preferences
 
 
 def _wm_auto(context):
@@ -283,7 +281,7 @@ def _face_split_watch():
     """Keep face selections split while a UV Editor is open (gizmo drags can't be intercepted)."""
     try:
         context = bpy.context
-        if (context.mode == 'EDIT_MESH' and _running is None and not _modal_running()
+        if (context.mode == 'EDIT_MESH' and _running is None and not modal_running()
                 and _any_uv_editor(context) and _face_split_wanted(context)):
             if split_face_selection(context):
                 if _custom_pivot is not None:
@@ -635,9 +633,9 @@ def _watch_custom_pivot():
     if _running is not None:
         return WATCH_INTERVAL  # still placing it
     global _move_hint
-    if _modal_running():
+    if modal_running():
         # Remember which kind of drag this is (a cancelled move must not leave the hint on for a rotate).
-        _move_hint = _modal_running(("TRANSFORM_OT_translate",))
+        _move_hint = modal_running(("TRANSFORM_OT_translate",))
         return WATCH_INTERVAL  # mid-drag: follow once the move is confirmed
     context = bpy.context
     try:
@@ -728,21 +726,6 @@ def draw_hints_right(context, region, title, rows):
 
 
 # --------------------------------------------------------------------------- helpers for timers
-
-
-def _modal_running(prefixes=("TRANSFORM_OT", "transform.")):
-    """True while a transform (grab/rotate/scale drag) is running in any window."""
-    wm = bpy.context.window_manager
-    if wm is None:
-        return False
-    for win in wm.windows:
-        try:
-            ops = win.modal_operators
-        except AttributeError:
-            return False
-        if any(op.bl_idname.startswith(prefixes) for op in ops):
-            return True
-    return False
 
 
 # --------------------------------------------------------------------------- registration

@@ -9,6 +9,8 @@ Blaya is enabled; "Don't Change" restores whatever Blender was set to before Bla
 
 import bpy
 
+from .runtime import preferences as _prefs
+
 STYLE_ITEMS = (
     ('KEEP', "Don't Change", "Leave Blender's axis indicator as configured in Preferences > Viewport"),
     ('BLENDER', "Blender Default", "Blender 5.3's interactive navigation gizmo at its default size (clickable)"),
@@ -25,10 +27,6 @@ STYLE_SETTINGS = {
     'AXES_THIN': ('MINIMAL', 25, 8, 80),
     'AXES_BOLD': ('MINIMAL', 64, 10, 80),
 }
-
-
-def _prefs(context):
-    return context.preferences.addons[__package__].preferences
 
 
 def _snapshot(view):

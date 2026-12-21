@@ -7,6 +7,8 @@ import time
 import bpy
 from bpy.props import EnumProperty
 
+from .runtime import preferences as _prefs
+
 VIEW_PIE = "BLAYA_MT_view_pie"
 
 AXES = (
@@ -17,10 +19,6 @@ AXES = (
     ('FRONT', "Front", ""),
     ('BACK', "Back", ""),
 )
-
-
-def _prefs(context):
-    return context.preferences.addons[__package__].preferences
 
 
 def _in_view3d(context):

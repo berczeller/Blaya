@@ -5,6 +5,8 @@
 import bpy
 from bpy.props import EnumProperty, IntProperty
 
+from .runtime import preferences as _prefs
+
 PREVIEW_NAME = "Smooth Preview"  # the only modifiers these operators ever add or remove
 SHADING_NAME = "Smooth Preview Shading"
 SHADING_GROUP = "Blaya Smooth Preview Shading"
@@ -57,10 +59,6 @@ def set_preview(obj, level, shade):
             obj.modifiers.move(names.index(SHADING_NAME), min(want, len(names) - 1))
     elif shading is not None:
         obj.modifiers.remove(shading)
-
-
-def _prefs(context):
-    return context.preferences.addons[__package__].preferences
 
 
 def _targets(context):

@@ -25,6 +25,8 @@ from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector, geometry
 
+from .runtime import preferences as _prefs
+
 SNAP_ITEMS = (
     ('VERTEX', "Vertex", "Snap the pivot to vertices", 'SNAP_VERTEX', 0),
     ('EDGE', "Edge Midpoint", "Snap the pivot to the middle of edges", 'SNAP_MIDPOINT', 1),
@@ -53,10 +55,6 @@ AXIS_HIDE_DOT = 0.97   # hide an axis that points (almost) straight at the viewe
 CLICK_SLOP = 4.0       # pixels the mouse may move and still count as a click
 
 _running = None  # the active pivot edit operator, if any
-
-
-def _prefs(context):
-    return context.preferences.addons[__package__].preferences
 
 
 def in_pivot_edit():

@@ -15,9 +15,12 @@ turns Empties into real collections with the same names.
 """
 
 import re
+import uuid
 
 import bpy
 from mathutils import Matrix, Quaternion
+
+from .runtime import preferences, require_finished, set_handlers
 
 GROUP_KEY = "blaya_set_empty"        # on each object: the Empty it belongs to
 ROOT_KEY = "blaya_set_empty_root"   # on the Empty itself
@@ -100,7 +103,8 @@ def bake_to_center(context, objects):
     context.view_layer.update()
     with context.temp_override(selected_editable_objects=objects, selected_objects=objects,
                                active_object=objects[0], object=objects[0]):
-        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True, properties=False)
+        result = bpy.ops.object.transform_apply(location=True, rotation=True, scale=True, properties=False)
+        require_finished(result, "Applying transforms")
     return single
 
 
@@ -291,23 +295,30 @@ class BLAYA_OT_empty_to_collection(bpy.types.Operator):
 # stay hidden when the Empty is shown. Shift+H keeps the selection visible, so a selected LOD stays shown
 # even though its Empty is hidden.
 
-HIDDEN_BEFORE_KEY = "blaya_hidden_before"  # on the Empty: children that were already hidden when it was hidden
-_hide_state = {}   # Empty name -> hidden (as last seen)
+HIDDEN_BEFORE_KEY = "blaya_hidden_before"
+_hide_state = {}
+_empty_cache = {}
+_hidden_children = {}
 _syncing = [False]
 _keep_selected = [False]  # set by Hide Unselected (Shift+H) for the update that follows it
 
 
 def _prefs():
     try:
-        return bpy.context.preferences.addons[__package__].preferences
+        return preferences()
     except (KeyError, AttributeError):
         return None
 
 
-def _empties(view_layer):
-    # Runs on every scene update (every frame of a drag). One pass over the view layer is about 1.5 ms
-    # with 6000 objects, while looking objects up by name is linear per lookup and took 100 ms.
-    return [o for o in view_layer.objects if o.type == 'EMPTY']
+def _layer_key(layer):
+    return layer.id_data.session_uid, layer.as_pointer()
+
+
+def _empties(view_layer, refresh):
+    key = _layer_key(view_layer)
+    if refresh or key not in _empty_cache:
+        _empty_cache[key] = [o for o in view_layer.objects if o.type == 'EMPTY']
+    return _empty_cache[key]
 
 
 class BLAYA_OT_hide_unselected(bpy.types.Operator):
@@ -338,10 +349,10 @@ def _set_hidden(obj, state, view_layer):
     if obj.type == 'EMPTY':
         # A nested Empty hidden or shown by its parent isn't a change of its own: without this, the next
         # update would see it change and hide its children again right after they were shown.
-        _hide_state[obj.name] = state
+        _hide_state[(_layer_key(view_layer), obj.session_uid)] = state
 
 
-def sync_group_visibility(view_layer):
+def sync_group_visibility(view_layer, refresh=True):
     """Make the children of every Empty follow it when its visibility changed."""
     prefs = _prefs()
     if prefs is None or not prefs.group_hide_children or _syncing[0]:
@@ -350,12 +361,14 @@ def sync_group_visibility(view_layer):
     keep_selected, _keep_selected[0] = _keep_selected[0], False
     try:
         changed = []
-        for empty in _empties(view_layer):
+        layer = _layer_key(view_layer)
+        for empty in _empties(view_layer, refresh):
             hidden = _hidden(empty, view_layer)
             if hidden is None:
                 continue
-            was = _hide_state.get(empty.name)
-            _hide_state[empty.name] = hidden
+            key = (layer, empty.session_uid)
+            was = _hide_state.get(key)
+            _hide_state[key] = hidden
             if was is not None and was != hidden:  # first sight (file load, new Empty): leave it alone
                 changed.append(empty)
         if not changed:
@@ -367,19 +380,33 @@ def sync_group_visibility(view_layer):
             hidden = _hidden(empty, view_layer)
             kids = [c for c in empty.children_recursive if _hidden(c, view_layer) is not None]
             handled.update(c.name for c in kids)
-            if not kids:
+            if not kids and hidden:
                 continue
+            key = (layer, empty.session_uid)
             if hidden:
-                empty[HIDDEN_BEFORE_KEY] = [c.name for c in kids if _hidden(c, view_layer)]
+                prior = [c for c in kids if _hidden(c, view_layer)]
+                token = uuid.uuid4().hex
+                _hidden_children[key] = token, {c.session_uid for c in prior}
+                if HIDDEN_BEFORE_KEY not in view_layer:
+                    view_layer[HIDDEN_BEFORE_KEY] = {}
+                view_layer[HIDDEN_BEFORE_KEY][token] = [empty.name] + [c.name for c in prior]
                 for c in kids:
                     if not (keep_selected and c.select_get(view_layer=view_layer)):
                         _set_hidden(c, True, view_layer)
             else:
-                keep = set(empty.get(HIDDEN_BEFORE_KEY, []))
+                history = view_layer.get(HIDDEN_BEFORE_KEY, {})
+                saved, keep = _hidden_children.pop(key, (None, None))
+                if saved is None or saved not in history:
+                    saved = next((k for k, names in history.items() if names and names[0] == empty.name), None)
+                if keep is None:
+                    names = list(history[saved])[1:] if saved is not None else empty.get(HIDDEN_BEFORE_KEY, [])
+                    keep = {c.session_uid for c in kids if c.name in names}
                 for c in kids:
-                    if c.name not in keep:
+                    if c.session_uid not in keep:
                         _set_hidden(c, False, view_layer)
-                if HIDDEN_BEFORE_KEY in empty:
+                if saved is not None:
+                    del history[saved]
+                if HIDDEN_BEFORE_KEY in empty and empty.is_editable:
                     del empty[HIDDEN_BEFORE_KEY]
     finally:
         _syncing[0] = False
@@ -388,12 +415,25 @@ def sync_group_visibility(view_layer):
 @bpy.app.handlers.persistent
 def _on_depsgraph(scene, depsgraph):
     if not _syncing[0]:
-        sync_group_visibility(depsgraph.view_layer)
+        refresh = depsgraph.id_type_updated('SCENE') or depsgraph.id_type_updated('COLLECTION')
+        try:
+            sync_group_visibility(depsgraph.view_layer, refresh)
+        except ReferenceError:
+            _empty_cache.clear()
 
 
 @bpy.app.handlers.persistent
 def _on_load_post(*_args):
-    _hide_state.clear()  # the next update only records the loaded file's state
+    _hide_state.clear()
+    _empty_cache.clear()
+    _hidden_children.clear()
+    _keep_selected[0] = False
+
+
+_handlers = ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
+             (bpy.app.handlers.load_post, _on_load_post),
+             (bpy.app.handlers.undo_post, _on_load_post),
+             (bpy.app.handlers.redo_post, _on_load_post))
 
 
 _classes = (BLAYA_OT_set_empty, BLAYA_OT_reset_position, BLAYA_OT_empty_to_collection, BLAYA_OT_hide_unselected)
@@ -402,17 +442,11 @@ _classes = (BLAYA_OT_set_empty, BLAYA_OT_reset_position, BLAYA_OT_empty_to_colle
 def register():
     for cls in _classes:
         bpy.utils.register_class(cls)
-    for handlers, fn in ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
-                         (bpy.app.handlers.load_post, _on_load_post)):
-        if fn not in handlers:
-            handlers.append(fn)
+    set_handlers(_handlers, True)
 
 
 def unregister():
-    for handlers, fn in ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph),
-                         (bpy.app.handlers.load_post, _on_load_post)):
-        if fn in handlers:
-            handlers.remove(fn)
-    _hide_state.clear()
+    set_handlers(_handlers, False)
+    _on_load_post()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)
